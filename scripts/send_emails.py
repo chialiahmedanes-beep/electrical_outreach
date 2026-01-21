@@ -99,11 +99,11 @@ def send_email(
         logger.info(f"Sending email to {to_email}")
         server.send_message(msg)
         
-        logger.info(f"✓ Successfully sent email to {to_email}")
+        logger.info(f"[OK] Successfully sent email to {to_email}")
         return True
         
     except Exception as e:
-        logger.error(f"✗ Failed to send email to {to_email}: {e}")
+        logger.error(f"[FAILED] Failed to send email to {to_email}: {e}")
         return False
 
 

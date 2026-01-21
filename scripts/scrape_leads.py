@@ -1,6 +1,6 @@
 """
-Web scraper for collecting Algerian electrical engineering companies.
-Scrapes PagesJaunes DZ for "bureau d'étude électrique" listings.
+Multi-source web scraper for collecting Algerian electrical engineering companies.
+Supports multiple business directories and websites.
 """
 
 import sys
@@ -10,6 +10,7 @@ import random
 import logging
 from typing import List, Dict, Optional
 from urllib.parse import urljoin, quote
+import re
 
 import requests
 from bs4 import BeautifulSoup
@@ -23,6 +24,38 @@ from utils import helpers
 
 # Set up logging
 logger = helpers.setup_logging(config.LOG_FILE, config.LOG_LEVEL)
+
+
+# ============================================================================
+# SCRAPER CONFIGURATIONS FOR DIFFERENT SOURCES
+# ============================================================================
+
+SCRAPERS = {
+    "pagesjaunes_dz": {
+        "name": "PagesJaunes DZ",
+        "base_url": "https://www.pagesjaunes-dz.com",
+        "search_url_template": "https://www.pagesjaunes-dz.com/recherche/{query}",
+        "enabled": True
+    },
+    "ouedkniss": {
+        "name": "Ouedkniss Annonces",
+        "base_url": "https://www.ouedkniss.com",
+        "search_url_template": "https://www.ouedkniss.com/annonces?q={query}",
+        "enabled": True
+    },
+    "algerie_annonces": {
+        "name": "Algérie Annonces",
+        "base_url": "https://www.algerie-annonces.com",
+        "search_url_template": "https://www.algerie-annonces.com/recherche?q={query}",
+        "enabled": True
+    },
+    "google_search": {
+        "name": "Google Search (Algeria)",
+        "base_url": "https://www.google.com",
+        "search_url_template": "https://www.google.com/search?q={query}+algerie&gl=dz",
+        "enabled": False  # Requires more careful handling
+    }
+}
 
 
 def fetch_page(url: str, retries: int = 3) -> Optional[str]:
@@ -39,7 +72,7 @@ def fetch_page(url: str, retries: int = 3) -> Optional[str]:
     headers = {
         'User-Agent': config.USER_AGENT,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'fr-DZ,fr;q=0.9,en;q=0.8',
+        'Accept-Language': 'fr-DZ,fr;q=0.9,ar;q=0.8,en;q=0.7',
         'Accept-Encoding': 'gzip, deflate',
         'Connection': 'keep-alive',
     }
@@ -50,7 +83,8 @@ def fetch_page(url: str, retries: int = 3) -> Optional[str]:
             response = requests.get(
                 url,
                 headers=headers,
-                timeout=config.REQUEST_TIMEOUT
+                timeout=config.REQUEST_TIMEOUT,
+                verify=False  # For corporate proxies
             )
             response.raise_for_status()
             
@@ -68,12 +102,36 @@ def fetch_page(url: str, retries: int = 3) -> Optional[str]:
                 return None
 
 
-def parse_listing(html: str) -> List[Dict[str, str]]:
+def extract_email_from_text(text: str) -> Optional[str]:
+    """Extract email address from text using regex."""
+    email_pattern = r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b'
+    match = re.search(email_pattern, text)
+    return match.group(0) if match else None
+
+
+def extract_phone_from_text(text: str) -> Optional[str]:
+    """Extract Algerian phone number from text."""
+    # Algerian phone patterns: +213, 0, or direct
+    phone_patterns = [
+        r'\+213\s?\d{1,3}\s?\d{2}\s?\d{2}\s?\d{2}\s?\d{2}',
+        r'0\d{1,3}\s?\d{2}\s?\d{2}\s?\d{2}\s?\d{2}',
+        r'\d{10}'
+    ]
+    
+    for pattern in phone_patterns:
+        match = re.search(pattern, text)
+        if match:
+            return match.group(0)
+    return None
+
+
+def parse_generic_listing(html: str, source: str) -> List[Dict[str, str]]:
     """
-    Parse HTML and extract company information from listings.
+    Generic parser that attempts to extract company information from any HTML.
     
     Args:
         html: HTML content to parse
+        source: Source identifier
     
     Returns:
         List of dictionaries containing company information
@@ -81,17 +139,32 @@ def parse_listing(html: str) -> List[Dict[str, str]]:
     soup = BeautifulSoup(html, 'lxml')
     companies = []
     
-    # Note: The actual CSS selectors will depend on the website structure
-    # This is a template that should be adjusted based on actual HTML structure
+    # Common selectors for business listings
+    potential_selectors = [
+        'div.listing-item',
+        'div.result-item',
+        'div.company-card',
+        'article',
+        'div.search-result',
+        'div.annonce',
+        'li.result',
+        'div.business-listing'
+    ]
     
-    # Find all listing containers (adjust selector based on actual site)
-    listings = soup.find_all('div', class_='listing-item')  # Placeholder selector
+    listings = []
+    for selector in potential_selectors:
+        try:
+            found = soup.select(selector)
+            if found and len(found) > len(listings):
+                listings = found
+        except:
+            continue
     
     if not listings:
-        # Try alternative selectors
-        listings = soup.find_all('article')
-        
-    logger.info(f"Found {len(listings)} potential listings on page")
+        # Fallback: find all divs with certain classes
+        listings = soup.find_all(['div', 'article', 'li'], class_=re.compile(r'(result|listing|company|annonce|card)', re.I))
+    
+    logger.info(f"Found {len(listings)} potential listings from {source}")
     
     for listing in listings:
         try:
@@ -102,163 +175,223 @@ def parse_listing(html: str) -> List[Dict[str, str]]:
                 'Phone': '',
                 'Website': '',
                 'LinkedIn': '',
-                'GeneratedEmail': ''
+                'GeneratedEmail': '',
+                'Source': source
             }
             
-            # Extract company name (adjust selector)
-            name_elem = listing.find(['h2', 'h3', 'h4'], class_=['title', 'name', 'company-name'])
-            if name_elem:
-                company_data['Company'] = helpers.clean_text(name_elem.get_text())
+            # Extract company name
+            name_tags = ['h2', 'h3', 'h4', 'h5', 'a']
+            for tag in name_tags:
+                name_elem = listing.find(tag, class_=re.compile(r'(title|name|company|heading)', re.I))
+                if name_elem:
+                    company_data['Company'] = helpers.clean_text(name_elem.get_text())
+                    break
             
-            # Extract phone number
-            phone_elem = listing.find(['a', 'span'], class_=['phone', 'tel', 'telephone'])
-            if phone_elem:
-                phone_text = phone_elem.get_text() if phone_elem.get_text() else phone_elem.get('href', '')
-                company_data['Phone'] = helpers.clean_text(phone_text.replace('tel:', ''))
+            # If no name found, try first heading or strong tag
+            if not company_data['Company']:
+                name_elem = listing.find(['h1', 'h2', 'h3', 'h4', 'strong'])
+                if name_elem:
+                    company_data['Company'] = helpers.clean_text(name_elem.get_text())
+            
+            # Extract all text for email/phone extraction
+            listing_text = listing.get_text()
             
             # Extract email
-            email_elem = listing.find('a', href=lambda x: x and 'mailto:' in x)
+            email_elem = listing.find('a', href=re.compile(r'mailto:', re.I))
             if email_elem:
                 email = email_elem.get('href', '').replace('mailto:', '')
                 if helpers.validate_email(email):
                     company_data['Email'] = email
+            else:
+                # Try to find email in text
+                email = extract_email_from_text(listing_text)
+                if email and helpers.validate_email(email):
+                    company_data['Email'] = email
+            
+            # Extract phone
+            phone_elem = listing.find(['a', 'span'], href=re.compile(r'tel:', re.I))
+            if phone_elem:
+                phone_text = phone_elem.get_text() if phone_elem.get_text() else phone_elem.get('href', '')
+                company_data['Phone'] = helpers.clean_text(phone_text.replace('tel:', ''))
+            else:
+                # Try to find phone in text
+                phone = extract_phone_from_text(listing_text)
+                if phone:
+                    company_data['Phone'] = helpers.clean_text(phone)
             
             # Extract website
-            website_elem = listing.find('a', class_=['website', 'site', 'url'])
+            website_elem = listing.find('a', class_=re.compile(r'(website|site|url|link)', re.I))
             if website_elem:
                 website = website_elem.get('href', '')
-                if website and not website.startswith('mailto:'):
+                if website and not website.startswith('mailto:') and not website.startswith('tel:'):
                     company_data['Website'] = website
             
-            # Extract LinkedIn (if present)
-            linkedin_elem = listing.find('a', href=lambda x: x and 'linkedin.com' in str(x))
+            # Extract LinkedIn
+            linkedin_elem = listing.find('a', href=re.compile(r'linkedin\.com', re.I))
             if linkedin_elem:
                 company_data['LinkedIn'] = linkedin_elem.get('href', '')
             
-            # Extract contact name (often in description or details)
-            contact_elem = listing.find(['span', 'div'], class_=['contact', 'manager', 'director'])
-            if contact_elem:
-                company_data['ContactName'] = helpers.clean_text(contact_elem.get_text())
-            
             # Only add if we have at least a company name
-            if company_data['Company']:
+            if company_data['Company'] and len(company_data['Company']) > 2:
                 companies.append(company_data)
-                logger.debug(f"Extracted: {company_data['Company']}")
+                logger.debug(f"Extracted from {source}: {company_data['Company']}")
             
         except Exception as e:
-            logger.warning(f"Error parsing listing: {e}")
+            logger.warning(f"Error parsing listing from {source}: {e}")
             continue
     
     return companies
 
 
-def build_search_url(query: str, page: int = 1) -> str:
+def scrape_source(source_key: str, query: str, max_pages: int = 5) -> List[Dict[str, str]]:
     """
-    Build search URL for PagesJaunes DZ.
+    Scrape a specific source for companies.
     
     Args:
+        source_key: Key from SCRAPERS dict
         query: Search query
-        page: Page number
+        max_pages: Maximum pages to scrape
     
     Returns:
-        Complete search URL
+        List of companies found
     """
-    # Note: Adjust URL structure based on actual PagesJaunes DZ format
-    # This is a common pattern, but may need adjustment
-    encoded_query = quote(query)
+    if source_key not in SCRAPERS or not SCRAPERS[source_key]['enabled']:
+        logger.warning(f"Source {source_key} not available or disabled")
+        return []
     
-    if page == 1:
-        url = f"{config.BASE_URL}/recherche/{encoded_query}"
-    else:
-        url = f"{config.BASE_URL}/recherche/{encoded_query}?page={page}"
+    source = SCRAPERS[source_key]
+    logger.info(f"\n{'='*60}")
+    logger.info(f"Scraping: {source['name']}")
+    logger.info(f"{'='*60}")
     
-    return url
-
-
-def scrape_all_pages(max_pages: Optional[int] = None) -> List[Dict[str, str]]:
-    """
-    Scrape multiple pages of search results.
-    
-    Args:
-        max_pages: Maximum number of pages to scrape (None for unlimited)
-    
-    Returns:
-        List of all companies found across all pages
-    """
     all_companies = []
-    page = 1
-    max_pages = max_pages or config.MAX_PAGES or float('inf')
     
-    logger.info(f"Starting scrape for: {config.SEARCH_QUERY}")
-    logger.info(f"Maximum pages to scrape: {max_pages}")
+    # Build search URL
+    encoded_query = quote(query)
+    base_search_url = source['search_url_template'].format(query=encoded_query)
     
-    while page <= max_pages:
-        logger.info(f"\n{'='*60}")
-        logger.info(f"Scraping page {page}")
-        logger.info(f"{'='*60}")
+    for page in range(1, max_pages + 1):
+        # Construct page URL (different sites have different pagination)
+        if page == 1:
+            url = base_search_url
+        else:
+            # Common pagination patterns
+            url = f"{base_search_url}?page={page}"
         
-        # Build URL for current page
-        url = build_search_url(config.SEARCH_QUERY, page)
-        
-        # Fetch page content
+        # Fetch page
         html = fetch_page(url)
-        
         if not html:
-            logger.warning(f"Failed to fetch page {page}, stopping scrape")
+            logger.warning(f"Failed to fetch page {page} from {source['name']}")
             break
         
-        # Parse listings from page
-        companies = parse_listing(html)
+        # Parse listings
+        companies = parse_generic_listing(html, source['name'])
         
         if not companies:
-            logger.info(f"No companies found on page {page}, assuming end of results")
+            logger.info(f"No companies found on page {page} from {source['name']}")
             break
         
-        logger.info(f"Found {len(companies)} companies on page {page}")
+        logger.info(f"Found {len(companies)} companies on page {page} from {source['name']}")
         all_companies.extend(companies)
         
-        # Check if there's a next page (adjust selector based on actual site)
-        soup = BeautifulSoup(html, 'lxml')
-        next_button = soup.find('a', class_=['next', 'pagination-next', 'page-next'])
-        
-        if not next_button and page < max_pages:
-            logger.info("No 'next page' button found, assuming end of results")
-            break
-        
-        page += 1
-        
-        # Respectful delay between requests
-        if page <= max_pages:
+        # Respectful delay
+        if page < max_pages:
             delay = random.uniform(config.MIN_DELAY, config.MAX_DELAY)
             logger.info(f"Waiting {delay:.2f} seconds before next request...")
             time.sleep(delay)
     
+    logger.info(f"Total from {source['name']}: {len(all_companies)} companies")
+    return all_companies
+
+
+def scrape_all_sources(query: str, max_pages_per_source: int = 5) -> List[Dict[str, str]]:
+    """
+    Scrape all enabled sources for companies.
+    
+    Args:
+        query: Search query
+        max_pages_per_source: Max pages to scrape per source
+    
+    Returns:
+        Combined list of all companies from all sources
+    """
+    logger.info("="*60)
+    logger.info("MULTI-SOURCE SCRAPING STARTED")
+    logger.info("="*60)
+    logger.info(f"Search query: {query}")
+    logger.info(f"Max pages per source: {max_pages_per_source}")
+    
+    all_companies = []
+    
+    # Scrape each enabled source
+    for source_key, source_config in SCRAPERS.items():
+        if source_config['enabled']:
+            try:
+                companies = scrape_source(source_key, query, max_pages_per_source)
+                all_companies.extend(companies)
+                
+                # Delay between sources
+                if len(SCRAPERS) > 1:
+                    delay = random.uniform(3, 7)
+                    logger.info(f"Waiting {delay:.2f} seconds before next source...")
+                    time.sleep(delay)
+                    
+            except Exception as e:
+                logger.error(f"Error scraping {source_config['name']}: {e}")
+                continue
+    
+    # Remove duplicates based on company name
+    unique_companies = []
+    seen_names = set()
+    
+    for company in all_companies:
+        name_lower = company['Company'].lower().strip()
+        if name_lower not in seen_names:
+            seen_names.add(name_lower)
+            unique_companies.append(company)
+        else:
+            logger.debug(f"Duplicate removed: {company['Company']}")
+    
     logger.info(f"\n{'='*60}")
-    logger.info(f"Scraping complete! Total companies found: {len(all_companies)}")
+    logger.info(f"MULTI-SOURCE SCRAPING COMPLETE")
+    logger.info(f"{'='*60}")
+    logger.info(f"Total companies found: {len(all_companies)}")
+    logger.info(f"Unique companies: {len(unique_companies)}")
+    logger.info(f"Duplicates removed: {len(all_companies) - len(unique_companies)}")
     logger.info(f"{'='*60}\n")
     
-    return all_companies
+    return unique_companies
 
 
 def main():
     """
-    Main function to run the scraper.
+    Main function to run the multi-source scraper.
     """
     logger.info("="*60)
-    logger.info("ELECTRICAL OUTREACH - WEB SCRAPER")
+    logger.info("ELECTRICAL OUTREACH - MULTI-SOURCE WEB SCRAPER")
     logger.info("="*60)
     
     try:
-        # Scrape companies
-        companies = scrape_all_pages()
+        # Scrape from all sources
+        companies = scrape_all_sources(
+            query=config.SEARCH_QUERY,
+            max_pages_per_source=config.MAX_PAGES
+        )
         
         if not companies:
-            logger.warning("No companies found. Please check the website structure and selectors.")
+            logger.warning("No companies found from any source.")
+            logger.warning("This might be due to:")
+            logger.warning("1. Website structure changes")
+            logger.warning("2. Network/firewall issues")
+            logger.warning("3. Incorrect search query")
             return
         
         # Save to CSV
         logger.info(f"Saving {len(companies)} companies to {config.LEADS_CSV_PATH}")
-        helpers.write_csv(companies, config.LEADS_CSV_PATH)
+        
+        # Add additional columns if not present
+        fieldnames = ['Company', 'ContactName', 'Email', 'Phone', 'Website', 'LinkedIn', 'Source', 'GeneratedEmail']
+        helpers.write_csv(companies, config.LEADS_CSV_PATH, fieldnames=fieldnames)
         
         # Print summary
         logger.info("\n" + "="*60)
@@ -268,7 +401,18 @@ def main():
         logger.info(f"Companies with email: {sum(1 for c in companies if c.get('Email'))}")
         logger.info(f"Companies with phone: {sum(1 for c in companies if c.get('Phone'))}")
         logger.info(f"Companies with website: {sum(1 for c in companies if c.get('Website'))}")
-        logger.info(f"Data saved to: {config.LEADS_CSV_PATH}")
+        
+        # Summary by source
+        logger.info("\nBy Source:")
+        sources = {}
+        for company in companies:
+            source = company.get('Source', 'Unknown')
+            sources[source] = sources.get(source, 0) + 1
+        
+        for source, count in sources.items():
+            logger.info(f"  - {source}: {count} companies")
+        
+        logger.info(f"\nData saved to: {config.LEADS_CSV_PATH}")
         logger.info("="*60)
         
     except Exception as e:

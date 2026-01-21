@@ -11,6 +11,10 @@ from typing import Dict, Optional
 
 import pandas as pd
 import requests
+import urllib3
+
+# Disable SSL warnings for corporate proxies
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # Add parent directory to path to import config and utils
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -58,7 +62,8 @@ def generate_email_with_hf(prompt: str, max_retries: int = 3) -> Optional[str]:
                 config.HF_API_URL,
                 headers=headers,
                 json=payload,
-                timeout=30
+                timeout=30,
+                verify=False  # Disable SSL verification for corporate proxies
             )
             
             # Handle model loading (503 error)
@@ -224,7 +229,7 @@ def process_leads_csv(input_path: str, output_path: str = None) -> None:
             df.at[index, 'GeneratedEmail'] = email_text
             successful += 1
             
-            logger.info(f"✓ Generated email for {row.get('Company')} ({successful}/{len(df)})")
+            logger.info(f"[OK] Generated email for {row.get('Company')} ({successful}/{len(df)})")
             
             # Save progress after each generation (in case of interruption)
             df.to_csv(output_path, index=False, encoding='utf-8')
@@ -233,7 +238,7 @@ def process_leads_csv(input_path: str, output_path: str = None) -> None:
             time.sleep(1)
             
         except Exception as e:
-            logger.error(f"✗ Failed to generate email for {row.get('Company')}: {e}")
+            logger.error(f"[FAILED] Failed to generate email for {row.get('Company')}: {e}")
             failed += 1
             continue
     
